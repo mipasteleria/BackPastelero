@@ -58,6 +58,36 @@ const ventaMostradorSchema = new mongoose.Schema(
     // Folio de la terminal, para conciliar contra el corte de Mercado Pago.
     referencia: { type: String, default: "", trim: true },
 
+    // Estado del cobro.
+    //
+    // En efectivo nace "pagada": el dinero ya está en la caja. Con la
+    // terminal integrada NO: la venta se crea antes de que el cliente
+    // pase la tarjeta, porque hay que apartarle el stock y porque el
+    // número de orden es lo que liga la venta con la orden de Mercado
+    // Pago. Queda "pendiente" hasta que la terminal confirme.
+    //
+    // Solo las "pagada" cuentan en el corte del día.
+    estadoCobro: {
+      type: String,
+      enum: ["pendiente", "pagada", "fallida", "expirada"],
+      default: "pagada",
+      index: true,
+    },
+
+    // Datos de la orden en Mercado Pago Point. Vacío en efectivo y en
+    // las ventas con terminal registradas a mano.
+    pasarela: {
+      proveedor: { type: String, default: "" }, // "mercadopago-point"
+      orderId: { type: String, default: "" },   // ORD...
+      paymentId: { type: String, default: "" }, // PAY...
+      terminalId: { type: String, default: "" },
+      // Estado crudo tal como lo manda Mercado Pago, para poder
+      // investigar un cobro raro sin adivinar a qué lo tradujimos.
+      estadoMP: { type: String, default: "" },
+      detalleMP: { type: String, default: "" },
+      actualizadoAt: { type: Date, default: null },
+    },
+
     // Quién cobró. Importante al tener varias personas en mostrador.
     vendidoPor: { type: mongoose.Schema.Types.ObjectId, ref: "users", default: null },
     vendidoPorNombre: { type: String, default: "" },
@@ -77,5 +107,8 @@ const ventaMostradorSchema = new mongoose.Schema(
 // La consulta típica del dashboard y del corte de caja: ventas vivas de
 // un rango de fechas.
 ventaMostradorSchema.index({ createdAt: -1, cancelada: 1 });
+// El webhook de Mercado Pago llega con el id de la orden, no con el
+// nuestro: sin este índice habría que barrer la colección en cada aviso.
+ventaMostradorSchema.index({ "pasarela.orderId": 1 });
 
 module.exports = mongoose.model("VentaMostrador", ventaMostradorSchema);

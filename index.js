@@ -128,6 +128,9 @@ app.use("/cotizacion-catalogos", cotizacionCatalogosRoutes);
 app.use("/cotizacion-personalizada", cotizacionPersonalizadaRoutes);
 app.use("/vintage-catalogos", require("./src/routes/vintage"));
 app.use("/ventas-mostrador", require("./src/routes/ventasMostrador"));
+// Avisos de la terminal Point. Público porque lo llama Mercado Pago;
+// se defiende validando la firma `x-signature`, no con token.
+app.use("/webhook/mercadopago", require("./src/routes/webhookMercadoPago"));
 app.use("/vintage-pedidos", require("./src/routes/vintage/pedidos"));
 app.use("/carrito", require("./src/routes/carritoUnificado"));
 const cursosRoutes = require("./src/routes/cursos");

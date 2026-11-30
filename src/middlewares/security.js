@@ -69,7 +69,13 @@ const globalLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: msg,
-  skip: (req) => req.path === "/health" || req.path.startsWith("/video-stream") || req.path === "/webhook/stripe",
+  // Los webhooks quedan fuera del límite: los manda la pasarela, no un
+  // usuario, y toparlos significaría perder avisos de cobro.
+  skip: (req) =>
+    req.path === "/health" ||
+    req.path.startsWith("/video-stream") ||
+    req.path === "/webhook/stripe" ||
+    req.path.startsWith("/webhook/mercadopago"),
 });
 
 /**
