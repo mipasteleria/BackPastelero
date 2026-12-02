@@ -70,8 +70,12 @@ const recetaSchema = new mongoose.Schema(
     },
     portions: {
       type: Number,
-      required: [true, "El número de porciones es obligatorio"],
-      match: [/^\d+$/, "Número de porciones no válido"],
+      required: [true, "El rendimiento es obligatorio"],
+      // Sin `match`: es un validador de String y Mongoose lo ignora en
+      // un Number, así que nunca se aplicó. Decía `/^\d+$/` (solo
+      // enteros), que además contradice el propio campo: una receta
+      // puede rendir 1500 gramos o 0.5 kg.
+      min: [0, "El rendimiento no puede ser negativo"],
     },
 
     // ── Snapshots de tarifas globales al momento de guardar la receta ──
@@ -105,13 +109,19 @@ const recetaSchema = new mongoose.Schema(
       min: [0, "Las horas no pueden ser negativas"],
     },
 
+    // IEPS y costos adicionales son OPCIONALES: la mayoría de las
+    // recetas no llevan ninguno de los dos, y obligarlos solo hacía que
+    // el admin tecleara "0" en cada receta para poder guardar. Vacío
+    // significa cero, que es lo que el costeo ya asumía.
     special_tax: {
       type: Number,
-      required: [true, "El IEPS es obligatorio"],
+      default: 0,
+      min: [0, "El IEPS no puede ser negativo"],
     },
     additional_costs: {
       type: Number,
-      required: [true, "Los costos adicionales son obligatorios"],
+      default: 0,
+      min: [0, "Los costos adicionales no pueden ser negativos"],
     },
     total_cost: {
       type: Number,
