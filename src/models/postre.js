@@ -77,6 +77,25 @@ const postreSchema = new mongoose.Schema(
       default: 1,
       min: [0, "La cantidad no puede ser negativa"],
     },
+
+    // Postres hechos de VARIAS recetas: una caja de galletas surtidas
+    // lleva 4 de una receta, 4 de otra y 4 de otra.
+    //
+    // Mismo trato que el empaque: si hay renglones aquí, mandan sobre
+    // `recetaId`/`cantidadReceta`; si está vacío se sigue usando el par
+    // de siempre, así los postres ya dados de alta no se tocan.
+    recetas: {
+      type: [
+        new mongoose.Schema(
+          {
+            recetaId: { type: mongoose.Schema.Types.ObjectId, ref: "Receta", required: true },
+            cantidad: { type: Number, default: 1, min: [0, "La cantidad no puede ser negativa"] },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
     // Empaque varía por postre (domo, caja, base de cartón, etc.).
     // Se suma al costo unitario antes de aplicar el markup.
     //

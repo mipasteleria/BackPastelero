@@ -5,6 +5,7 @@ const Postre = require("../models/postre");
 const Receta = require("../models/recetas/recetas");
 const Cost = require("../models/costs");
 const { calcularEmpaque } = require("../utils/empaque");
+const { costearRecetasDePostre } = require("../utils/recetasDePostre");
 const { aplicarComisionAlPrecio, getConfigPasarela, comisionSobrePrecio } = require("../utils/comisionPasarela");
 const checkRoleToken = require("../middlewares/myRoleToken");
 
@@ -17,33 +18,31 @@ function round2(n) { return Math.round(n * 100) / 100; }
  * receta + empaque del postre + config global. Reusa el patrón de
  * galletaSabores.calcular-precio pero con empaque por postre.
  */
-async function calcularDesglosePostre({ recetaId, costoEmpaque = 0, empaque, cantidadReceta = 1, markupPctOverride } = {}) {
-  const receta = await Receta.findById(recetaId);
-  if (!receta) throw new Error("Receta no encontrada");
-  if (!receta.portions || receta.portions <= 0) {
-    throw new Error("La receta no tiene `portions` válido");
-  }
-
+async function calcularDesglosePostre({ recetaId, recetas, costoEmpaque = 0, empaque, cantidadReceta = 1, markupPctOverride } = {}) {
   const cfg = await Cost.findOne();
   const costoBranding = cfg?.costoBrandingPorPostre ?? 0;
   const markupDefault = cfg?.markupPostresPct ?? 60;
 
-  // Prioridad de markup: override del body > profit_margin de la receta > default global.
-  let markup;
-  if (typeof markupPctOverride === "number" && markupPctOverride >= 0) {
-    markup = markupPctOverride;
-  } else if (typeof receta.profit_margin === "number" && receta.profit_margin >= 0) {
-    markup = receta.profit_margin;
-  } else {
-    markup = markupDefault;
+  // Materia prima: uno o varios renglones de receta. Cada renglón es
+  // (total_cost / portions) × cantidad — si una receta rinde 40 y el
+  // postre usa 20, aporta la mitad de su costo.
+  const mp = await costearRecetasDePostre({ recetaId, cantidadReceta, recetas }, markupDefault);
+  if (mp.renglones.length === 0) {
+    throw new Error("El postre necesita al menos una receta con rendimiento válido");
   }
+  const costoMateriaPrima = mp.costoMateriaPrima;
 
-  // Materia prima = costo unitario de la receta × cuántas unidades usa
-  // este postre. Por ejemplo si la receta rinde 40 porciones y este
-  // postre usa 20, materia prima = (total_cost / 40) × 20 = total_cost / 2.
-  const cantidad = Math.max(0, Number(cantidadReceta) || 1);
-  const costoUnitarioReceta = receta.total_cost / receta.portions;
-  const costoMateriaPrima = round2(costoUnitarioReceta * cantidad);
+  // Prioridad de markup: override del body > margen de las recetas
+  // (solo si todas coinciden) > default global.
+  let markup;
+  let markupFuente;
+  if (typeof markupPctOverride === "number" && markupPctOverride >= 0) {
+    markup = markupPctOverride; markupFuente = "manual";
+  } else if (mp.markupRecetas != null) {
+    markup = mp.markupRecetas; markupFuente = "receta";
+  } else {
+    markup = markupDefault; markupFuente = "global";
+  }
 
   // Empaque: si vienen renglones ligados a materia prima, mandan sobre el
   // número manual histórico. Así los postres viejos siguen costeando igual.
@@ -66,16 +65,28 @@ async function calcularDesglosePostre({ recetaId, costoEmpaque = 0, empaque, can
     ? 0
     : comisionSobrePrecio(comision.precioFinal, cfgPasarela);
 
+  // `receta` (singular) se conserva para las pantallas que ya lo leen:
+  // con un solo renglón apunta a esa receta, como siempre.
+  const unico = mp.renglones.length === 1 ? mp.renglones[0] : null;
+
   return {
-    receta: {
-      _id: receta._id,
-      nombre_receta: receta.nombre_receta,
-      portions: receta.portions,
-      total_cost: receta.total_cost,
-      unidadRendimiento: receta.unidadRendimiento || "porcion",
-    },
-    cantidadReceta: cantidad,
-    costoUnitarioReceta: round2(costoUnitarioReceta),
+    receta: unico
+      ? {
+          _id: unico.recetaId,
+          nombre_receta: unico.nombre,
+          portions: unico.portions,
+          total_cost: unico.totalCost,
+          unidadRendimiento: unico.unidad,
+        }
+      : null,
+    // El desglose renglón por renglón: con un surtido es lo único que
+    // explica de dónde sale el costo.
+    recetas: mp.renglones,
+    markupFuente,
+    markupsDifieren: mp.markupsDifieren,
+    advertencias: mp.advertencias,
+    cantidadReceta: unico ? unico.cantidad : null,
+    costoUnitarioReceta: unico ? unico.costoUnitario : null,
     costoMateriaPrima,
     costoBranding,
     costoEmpaque: costoEmpaqueFinal,
@@ -130,6 +141,7 @@ const CAMPOS_EDITABLES = [
   "orden",
   "recetaId",
   "cantidadReceta",
+  "recetas",
   "costoEmpaque",
   "empaque",
   "categoria",
@@ -209,11 +221,15 @@ router.get("/destacados", async (req, res) => {
  */
 router.post("/calcular-precio", checkRoleToken("admin"), async (req, res) => {
   try {
-    const { recetaId, costoEmpaque, empaque, cantidadReceta, markupPct } = req.body || {};
-    if (!recetaId) return res.status(400).json({ message: "recetaId es requerido" });
+    const { recetaId, recetas, costoEmpaque, empaque, cantidadReceta, markupPct } = req.body || {};
+    const hayRenglones = Array.isArray(recetas) && recetas.some((r) => r?.recetaId);
+    if (!recetaId && !hayRenglones) {
+      return res.status(400).json({ message: "Se necesita al menos una receta" });
+    }
 
     const data = await calcularDesglosePostre({
       recetaId,
+      recetas,
       costoEmpaque,
       empaque,
       cantidadReceta,

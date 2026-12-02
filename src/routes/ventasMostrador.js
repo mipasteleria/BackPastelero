@@ -6,6 +6,7 @@ const Postre = require("../models/postre");
 const PostreMesa = require("../models/cotizacionCatalogos/postre");
 const { costearPostreMesa } = require("../utils/costeoPostreMesa");
 const { calcularEmpaque } = require("../utils/empaque");
+const { costearRecetasDePostre } = require("../utils/recetasDePostre");
 const Receta = require("../models/recetas/recetas");
 const Cost = require("../models/costs");
 const { generarNumeroOrden } = require("../utils/orderNumber");
@@ -100,12 +101,18 @@ async function costoUnitarioDe(item, cfg) {
       return costearPostreMesa(p, markup, costoEmpaque).costoUnitario;
     }
     if (item.tipo === "postre") {
-      const p = await Postre.findById(item.refId).select("recetaId cantidadReceta costoEmpaque").lean();
-      if (!p?.recetaId) return null;
-      const r = await Receta.findById(p.recetaId).select("total_cost portions").lean();
-      if (!(r?.portions > 0)) return null;
-      const mp = (r.total_cost / r.portions) * (Number(p.cantidadReceta) || 1);
-      return round2(mp + (cfg?.costoBrandingPorPostre || 0) + (Number(p.costoEmpaque) || 0));
+      // Un postre puede salir de una receta o de varias (los surtidos),
+      // así que el costo se resuelve con el mismo módulo que usa la
+      // pantalla de costeo — si divergieran, el mostrador congelaría un
+      // costo distinto del que ve el admin.
+      const p = await Postre.findById(item.refId).select("recetaId cantidadReceta recetas costoEmpaque empaque").lean();
+      if (!p) return null;
+      const { costoMateriaPrima, renglones } = await costearRecetasDePostre(p, 0);
+      if (renglones.length === 0) return null;
+      const tieneRenglones = Array.isArray(p.empaque) && p.empaque.length > 0;
+      const { total: empaqueRenglones } = tieneRenglones ? await calcularEmpaque(p.empaque) : { total: 0 };
+      const empaque = tieneRenglones ? empaqueRenglones : (Number(p.costoEmpaque) || 0);
+      return round2(costoMateriaPrima + (cfg?.costoBrandingPorPostre || 0) + empaque);
     }
   } catch (e) {
     console.error("[ventas-mostrador] costo:", e.message);
