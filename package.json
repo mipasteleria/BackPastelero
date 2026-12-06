@@ -29,7 +29,7 @@
     "jsonwebtoken": "^9.0.2",
     "mime": "^4.0.4",
     "mongodb": "^6.21.0",
-    "mongoose": "^8.4.4",
+    "mongoose": "^8.24.10",
     "multer": "^2.0.0",
     "node-cron": "^4.2.1",
     "nodemailer": "^10.3.1",
