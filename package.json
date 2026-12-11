@@ -28,7 +28,7 @@
     "helmet": "^8.2.0",
     "jsonwebtoken": "^9.0.2",
     "mime": "^4.0.4",
-    "mongodb": "^6.21.0",
+    "mongodb": "^7.10.0",
     "mongoose": "^8.4.4",
     "multer": "^2.0.0",
     "node-cron": "^4.2.1",
