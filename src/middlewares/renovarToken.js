@@ -32,6 +32,13 @@ function renovarTokenSiExpira(req, res, next) {
           const nuevo = jwt.sign(payload, process.env.JWT_SIGN, { expiresIn: "8h" });
           res.setHeader("X-Token-Renovado", nuevo);
           res.setHeader("Access-Control-Expose-Headers", "X-Token-Renovado");
+          // Sin esto el navegador puede guardar la respuesta —con su
+          // token dentro— y volver a servirla días después. Al
+          // reutilizarla, el front guardaba ese token viejo encima del
+          // recién obtenido al iniciar sesión, y la sesión moría al
+          // minuto de entrar. Una respuesta que carga credenciales no
+          // se guarda nunca.
+          res.setHeader("Cache-Control", "no-store, max-age=0");
         }
       }
     } catch (e) {
