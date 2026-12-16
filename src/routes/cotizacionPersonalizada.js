@@ -31,6 +31,75 @@ const DATOS_BANCARIOS = {
 
 const PREFIJO_ORDEN = { pastel: "PAS", cupcake: "CUP", "mesa-postres": "SNA", galleta: "GAL" };
 
+const FRONT = (process.env.FRONT_DOMAIN || "https://www.pasteleriaelruisenor.com").replace(/\/$/, "");
+
+const NOMBRE_TIPO = {
+  pastel: "Pastel personalizado",
+  cupcake: "Cupcakes personalizados",
+  "mesa-postres": "Mesa de postres",
+  galleta: "Galletas decoradas",
+};
+
+/**
+ * Avisa por correo que entró una solicitud de cotización.
+ *
+ * Es best-effort a propósito: una falla de correo nunca debe tirar la
+ * creación de la cotización. Para la clienta el correo es una cortesía;
+ * para la dueña es el único aviso de que hay trabajo esperando, así que
+ * si falla queda en el log y la cotización sigue en el panel.
+ */
+async function avisarAdminNuevaCotizacion(doc) {
+  const to = process.env.EMAIL_USER;
+  if (!to) return;
+
+  const fecha = doc.evento?.fecha
+    ? new Date(doc.evento.fecha).toLocaleDateString("es-MX", { weekday: "long", day: "2-digit", month: "long", year: "numeric" })
+    : "Sin fecha";
+
+  // Días que faltan para el evento. Es el dato que decide si hay que
+  // contestar hoy mismo, así que va en el asunto.
+  const dias = doc.evento?.fecha
+    ? Math.ceil((new Date(doc.evento.fecha) - Date.now()) / 86400000)
+    : null;
+  const urgencia = dias == null ? "" : dias <= 7 ? ` · ¡faltan ${dias} días!` : ` · en ${dias} días`;
+
+  const fila = (etiqueta, valor) =>
+    valor ? `<p style="margin:0"><strong>${etiqueta}:</strong> ${valor}</p>` : "";
+
+  const transporter = nodemailer.createTransport({
+    service: "gmail",
+    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS },
+  });
+
+  await transporter.sendMail({
+    from: `Pastelería el Ruiseñor <${process.env.EMAIL_USER}>`,
+    to,
+    replyTo: doc.cliente?.email || undefined,
+    subject: `Nueva solicitud: ${NOMBRE_TIPO[doc.tipoProducto] || "cotización"} ${doc.numeroOrden || ""}${urgencia}`,
+    html: `
+      <div style="font-family:Arial,sans-serif;color:#3a3a3a;max-width:560px">
+        <h2 style="color:#540027;margin:0 0 12px">Llegó una solicitud de cotización</h2>
+        ${fila("Tipo", NOMBRE_TIPO[doc.tipoProducto] || doc.tipoProducto)}
+        ${fila("Número de orden", doc.numeroOrden)}
+        ${fila("Fecha del evento", fecha)}
+        ${fila("Porciones / piezas", doc.evento?.invitados)}
+        <h3 style="color:#540027;margin:16px 0 6px">Cliente</h3>
+        ${fila("Nombre", doc.cliente?.nombre)}
+        ${fila("Teléfono", doc.cliente?.telefono)}
+        ${fila("Correo", doc.cliente?.email)}
+        <p style="margin:20px 0 0">
+          <a href="${FRONT}/dashboard/cotizaciones-personalizadas/${doc._id}"
+             style="background:#540027;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">
+            Ver y cotizar
+          </a>
+        </p>
+        <p style="margin-top:16px;font-size:13px;color:#888">
+          Aviso automático de la página. No hace falta responder este correo.
+        </p>
+      </div>`,
+  });
+}
+
 // Multiplicador de complejidad por número de pisos. Mismo valor que usa
 // el front en cakePersonalizado.jsx para que el estimado del cliente
 // coincida con el cálculo admin del back.
@@ -270,6 +339,13 @@ router.post("/", async (req, res) => {
         ...extra,
       });
     }
+
+    // Aviso a la dueña. No se espera a que el correo salga: el cliente ya
+    // llenó su parte y no tiene por qué ver la pantalla girando mientras
+    // Gmail contesta.
+    avisarAdminNuevaCotizacion(doc).catch((e) =>
+      console.error("No se pudo avisar de la nueva cotización:", e.message)
+    );
 
     res.status(201).json({ message: "Cotización creada", data: doc });
   } catch (e) {

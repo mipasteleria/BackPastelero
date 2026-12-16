@@ -58,7 +58,16 @@ router.get("/dashboard-agenda", checkRoleToken("admin"), async (req, res) => {
 
     const [galletas, postres, vintage, cotizaciones, bloqueadas, mostrador] = await Promise.all([
       GalletaPedido.find({ ...enMes("fechaEntrega"), estadoPago: "paid" }),
-      PostrePedido.find({ ...enMes("fechaEntrega"), estadoPago: "paid" }),
+      // Los de la página solo cuentan si Stripe cobró. Los capturados a
+      // mano cuentan siempre: un encargo con anticipo parcial sigue
+      // pendiente de pago, pero hay que hornearlo igual — si se filtrara
+      // por "paid" desaparecería de la agenda justo el pedido que más
+      // atención necesita.
+      PostrePedido.find({
+        ...enMes("fechaEntrega"),
+        $or: [{ estadoPago: "paid" }, { origen: "manual" }],
+        estado: { $ne: "cancelado" },
+      }),
       VintagePedido.find({ ...enMes("fecha"), status: { $regex: /^(Agendado|Entregado)/ } }),
       Cotizacion.find({ ...enMes("evento.fecha"), status: { $regex: /^(Agendado|Entregado)/ } }),
       FechaBloqueada.find({ fecha: { $gte: `${mes}-01`, $lt: fin.toISOString().slice(0, 10) } }),
@@ -120,9 +129,15 @@ router.get("/dashboard-agenda", checkRoleToken("admin"), async (req, res) => {
     const conMetodo = [
       ...vintage.map((p) => ({ metodo: p.anticipoMetodo, monto: p.total || 0 })),
       ...cotizaciones.map((p) => ({ metodo: p.anticipoMetodo, monto: p.precio || 0 })),
-      // Galletas y postres se cobran en línea, así que siempre llevan comisión.
+      // Galletas se cobran siempre en línea, así que llevan comisión.
       ...galletas.map((p) => ({ metodo: "stripe", monto: p.total || 0 })),
-      ...postres.map((p) => ({ metodo: "stripe", monto: p.total || 0 })),
+      // Postres: los de la página pasan por Stripe, pero un encargo
+      // capturado a mano pudo cobrarse en efectivo. Cobrarle comisión a
+      // ese sería inventarle un gasto a la pastelería.
+      ...postres.map((p) => ({
+        metodo: p.origen === "manual" ? (p.metodoPago || "efectivo") : "stripe",
+        monto: p.total || 0,
+      })),
       // Mostrador: la terminal de Mercado Pago cobra comisión; el
       // efectivo entra completo.
       ...mostrador.map((v) => ({ metodo: v.metodoPago === "terminal" ? "terminal" : "efectivo", monto: v.total || 0 })),

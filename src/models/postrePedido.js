@@ -44,9 +44,23 @@ const postrePedidoSchema = new mongoose.Schema(
     numeroOrden:  { type: String, required: true, unique: true, index: true },
     consecutivo:  { type: Number, required: true },
 
+    // De dónde salió el pedido. "web" = lo levantó el cliente y pagó con
+    // Stripe. "manual" = se lo encargaron directo a la pastelería (WhatsApp,
+    // teléfono, mostrador) y lo capturó el admin.
+    origen: { type: String, enum: ["web", "manual"], default: "web", index: true },
+
     cliente: {
       nombre:    { type: String, required: true, trim: true },
-      email:     { type: String, required: true, lowercase: true, trim: true },
+      // En un pedido manual el correo no siempre existe: mucha clienta
+      // encarga por WhatsApp y nunca da uno. Se le comparte el comprobante
+      // por enlace, así que no se le puede exigir aquí.
+      email: {
+        type: String,
+        lowercase: true,
+        trim: true,
+        default: "",
+        required: [function () { return this.origen !== "manual"; }, "El correo es obligatorio"],
+      },
       telefono:  { type: String, required: true, trim: true },
       userId:    { type: mongoose.Schema.Types.ObjectId, ref: "users", default: null },
     },
@@ -77,6 +91,34 @@ const postrePedidoSchema = new mongoose.Schema(
     },
     stripeSessionId:        { type: String, default: "" },
     stripePaymentIntentId:  { type: String, default: "" },
+
+    /**
+     * Cómo se cobró. Importa para los analíticos: la comisión de pasarela
+     * solo se paga con tarjeta. Si se asume "stripe" para todo, un pedido
+     * cobrado en efectivo inventa un gasto que nunca existió.
+     */
+    metodoPago: {
+      type: String,
+      enum: ["stripe", "efectivo", "transferencia", "terminal", ""],
+      default: "",
+    },
+
+    /**
+     * Anticipo de un pedido manual. `monto` 0 significa que no dio nada y
+     * paga todo al entregar; `monto` igual al total significa que liquidó
+     * al encargar. Lo que falta siempre es total − anticipo.monto.
+     */
+    anticipo: {
+      monto:  { type: Number, default: 0, min: 0 },
+      metodo: { type: String, enum: ["efectivo", "transferencia", "terminal", ""], default: "" },
+      fecha:  { type: Date, default: null },
+    },
+
+    /**
+     * Token del comprobante público. Es lo que se le manda a la clienta por
+     * WhatsApp para que vea su pedido registrado sin tener cuenta.
+     */
+    publicToken: { type: String, default: "", index: true },
 
     estado: {
       type: String,

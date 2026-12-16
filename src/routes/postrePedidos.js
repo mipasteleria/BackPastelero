@@ -208,6 +208,211 @@ router.post("/checkout", async (req, res) => {
   }
 });
 
+// ── POST /postrePedidos/manual — admin: pedido encargado directo ───
+/**
+ * Captura un pedido que le encargaron a la pastelería fuera de la página
+ * (WhatsApp, teléfono, mostrador) para que aparezca en la agenda.
+ *
+ * Diferencias a propósito con /checkout:
+ *  - No pasa por Stripe. El cobro se registra tal como ocurrió.
+ *  - No exige correo: muchas clientas solo dejan teléfono.
+ *  - No aplica la regla de 2 días hábiles ni las fechas bloqueadas. Esas
+ *    reglas existen para que un desconocido no comprometa a la pastelería;
+ *    aquí quien captura es la dueña, que ya decidió que sí puede.
+ */
+router.post("/manual", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const {
+      cliente, items, tipoEntrega, fechaEntrega, horaEntrega,
+      direccionEnvio, notas, costoEnvio: costoEnvioManual,
+      anticipoMonto, anticipoMetodo,
+    } = req.body || {};
+
+    if (!cliente?.nombre || !cliente?.telefono) {
+      return res.status(400).json({ message: "Necesitamos al menos nombre y teléfono de quien encarga" });
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ message: "Agrega al menos un postre al pedido" });
+    }
+    if (!["recogida", "envio"].includes(tipoEntrega)) {
+      return res.status(400).json({ message: "Indica si lo recoge o se lo llevas" });
+    }
+    if (!fechaEntrega) return res.status(400).json({ message: "Falta la fecha de entrega" });
+    if (!horaEntrega)  return res.status(400).json({ message: "Falta la hora de entrega" });
+
+    // Snapshot de nombre y precio: si mañana cambia el precio del postre,
+    // este pedido conserva lo que se le cotizó a la clienta.
+    const postreIds = [...new Set(items.map((it) => it.postreId).filter(Boolean))];
+    const postresDB = await Postre.find({ _id: { $in: postreIds } });
+    const postreMap = new Map(postresDB.map((p) => [String(p._id), p]));
+
+    const itemsNorm = [];
+    let subtotalProductos = 0;
+    for (const [idx, it] of items.entries()) {
+      const p = postreMap.get(String(it.postreId));
+      if (!p) return res.status(400).json({ message: `El postre ${idx + 1} ya no existe en el catálogo` });
+      const cantidad = Number(it.cantidad);
+      if (!Number.isFinite(cantidad) || cantidad <= 0) {
+        return res.status(400).json({ message: `Cantidad inválida en ${p.nombre}` });
+      }
+      // El precio se puede ajustar a mano: un encargo directo a veces lleva
+      // un precio distinto al del catálogo (cortesía, mayoreo, cambio de
+      // tamaño). Si no se manda, se usa el del catálogo.
+      const precioUnitario = it.precioUnitario != null && Number(it.precioUnitario) >= 0
+        ? Number(it.precioUnitario)
+        : Number(p.precio);
+      const subtotal = Math.round(precioUnitario * cantidad * 100) / 100;
+      itemsNorm.push({ postreId: p._id, slug: p.slug, nombre: p.nombre, precioUnitario, cantidad, subtotal });
+      subtotalProductos += subtotal;
+    }
+    subtotalProductos = Math.round(subtotalProductos * 100) / 100;
+
+    // En un pedido manual el envío se cobra a criterio de la pastelería,
+    // así que se acepta el monto capturado en vez de calcularlo por zona.
+    let costoEnvio = 0;
+    let direccionFinal = {};
+    if (tipoEntrega === "envio") {
+      costoEnvio = Math.max(0, Number(costoEnvioManual) || 0);
+      direccionFinal = {
+        calleNumero: direccionEnvio?.calleNumero || "",
+        colonia:     direccionEnvio?.colonia || "",
+        municipio:   direccionEnvio?.municipio || "",
+        referencias: direccionEnvio?.referencias || "",
+        zona:        direccionEnvio?.zona || "",
+      };
+    }
+
+    const total = Math.round((subtotalProductos + costoEnvio) * 100) / 100;
+
+    // El anticipo nunca puede pasar del total: si se captura de más, queda
+    // un saldo negativo que el comprobante le mostraría a la clienta.
+    const anticipo = Math.min(Math.max(0, Number(anticipoMonto) || 0), total);
+    const metodo = ["efectivo", "transferencia", "terminal"].includes(anticipoMetodo) ? anticipoMetodo : "";
+    if (anticipo > 0 && !metodo) {
+      return res.status(400).json({ message: "Dinos con qué método pagó el anticipo" });
+    }
+    const liquidado = anticipo >= total && total > 0;
+
+    const { numeroOrden, consecutivo } = await generarNumeroOrden("POS");
+
+    const pedido = await PostrePedido.create({
+      numeroOrden,
+      consecutivo,
+      origen: "manual",
+      cliente: {
+        nombre:   cliente.nombre,
+        email:    cliente.email ? String(cliente.email).toLowerCase().trim() : "",
+        telefono: cliente.telefono,
+        userId:   cliente.userId || null,
+      },
+      items: itemsNorm,
+      subtotalProductos,
+      costoEnvio,
+      total,
+      tipoEntrega,
+      fechaEntrega: new Date(fechaEntrega),
+      horaEntrega,
+      direccionEnvio: direccionFinal,
+      notas: (notas || "").slice(0, 500),
+      // Un anticipo parcial no es "pagado": queda pendiente para que el
+      // saldo no se pierda de vista hasta que se liquide.
+      estadoPago: liquidado ? "paid" : "pending",
+      estado: "confirmado",
+      metodoPago: metodo,
+      anticipo: { monto: anticipo, metodo, fecha: anticipo > 0 ? new Date() : null },
+      publicToken: require("crypto").randomBytes(16).toString("hex"),
+    });
+
+    // Que entre al calendario igual que un pedido de la página.
+    try {
+      const eventId = await require("../utils/googleCalendar").createPostreEvent(pedido);
+      if (eventId) { pedido.calendarEventId = eventId; await pedido.save(); }
+    } catch (e) {
+      console.error("No se pudo crear el evento de calendario del pedido manual:", e.message);
+    }
+
+    res.status(201).json({
+      message: "Pedido agendado",
+      data: pedido,
+      enlaceComprobante: `${FRONT_DOMAIN}/pedido/${pedido.publicToken}`,
+    });
+  } catch (error) {
+    console.error("Error creando pedido manual de postres:", error);
+    res.status(400).json({ message: error.message || "No se pudo agendar el pedido" });
+  }
+});
+
+// ── PATCH /postrePedidos/:id/pago — admin: registrar el saldo ──────
+// Para cuando la clienta liquida al recoger. Deja el pedido en "paid" y
+// guarda con qué pagó el resto.
+router.patch("/:id/pago", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const { monto, metodo } = req.body || {};
+    const pedido = await PostrePedido.findById(req.params.id);
+    if (!pedido) return res.status(404).json({ message: "Pedido no encontrado" });
+
+    const abonado = Number(pedido.anticipo?.monto) || 0;
+    const porCobrar = Math.round((pedido.total - abonado) * 100) / 100;
+    const abono = monto != null ? Math.min(Math.max(0, Number(monto) || 0), porCobrar) : porCobrar;
+
+    if (!["efectivo", "transferencia", "terminal"].includes(metodo)) {
+      return res.status(400).json({ message: "Indica con qué método pagó" });
+    }
+
+    pedido.anticipo = {
+      monto: Math.round((abonado + abono) * 100) / 100,
+      metodo,
+      fecha: pedido.anticipo?.fecha || new Date(),
+    };
+    pedido.metodoPago = metodo;
+    if (pedido.anticipo.monto >= pedido.total) pedido.estadoPago = "paid";
+    await pedido.save();
+
+    res.json({ message: "Pago registrado", data: pedido });
+  } catch (error) {
+    res.status(400).json({ message: error.message });
+  }
+});
+
+// ── GET /postrePedidos/public/:token — comprobante para la clienta ──
+/**
+ * Lo que se abre desde el enlace de WhatsApp. Whitelist estricta: la
+ * clienta ve su pedido, nunca notas internas ni costos.
+ */
+router.get("/public/:token", async (req, res) => {
+  try {
+    const token = String(req.params.token || "");
+    if (token.length < 16) return res.status(404).json({ message: "Comprobante no encontrado" });
+    const p = await PostrePedido.findOne({ publicToken: token });
+    if (!p) return res.status(404).json({ message: "Comprobante no encontrado" });
+
+    const abonado = Number(p.anticipo?.monto) || 0;
+    res.json({
+      data: {
+        numeroOrden: p.numeroOrden,
+        estado: p.estado,
+        cliente: { nombre: p.cliente?.nombre || "" },
+        items: (p.items || []).map((it) => ({
+          nombre: it.nombre, cantidad: it.cantidad,
+          precioUnitario: it.precioUnitario, subtotal: it.subtotal,
+        })),
+        subtotalProductos: p.subtotalProductos,
+        costoEnvio: p.costoEnvio,
+        total: p.total,
+        anticipo: abonado,
+        saldo: Math.round((p.total - abonado) * 100) / 100,
+        tipoEntrega: p.tipoEntrega,
+        fechaEntrega: p.fechaEntrega,
+        horaEntrega: p.horaEntrega,
+        direccionEnvio: p.tipoEntrega === "envio" ? p.direccionEnvio : null,
+        notas: p.notas,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
 // ── GET /postrePedidos/orden/:numeroOrden — público ────────────────
 // Cualquiera con el número de orden puede consultar su estado. Whitelist
 // de campos — no expone notasInternas ni datos sensibles del cliente.
