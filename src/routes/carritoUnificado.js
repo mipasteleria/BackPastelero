@@ -137,7 +137,7 @@ router.post("/checkout", async (req, res) => {
           const reglaCantidad = require("../utils/cantidadVenta").validarCantidad(p, cantidad);
           if (!reglaCantidad.ok) throw new Error(reglaCantidad.error);
           const subtotal = round2(Number(p.precio) * cantidad);
-          itemsNorm.push({ postreId: p._id, slug: p.slug, nombre: p.nombre, precioUnitario: Number(p.precio), cantidad, subtotal });
+          itemsNorm.push({ postreId: p._id, slug: p.slug, nombre: p.nombre, imagenUrl: p.imagenUrl || "", precioUnitario: Number(p.precio), cantidad, subtotal });
           subtotalProductos += subtotal;
         }
         subtotalProductos = round2(subtotalProductos);

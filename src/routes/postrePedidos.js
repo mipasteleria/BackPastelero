@@ -96,6 +96,7 @@ router.post("/checkout", async (req, res) => {
         postreId:       p._id,
         slug:           p.slug,
         nombre:         p.nombre,
+        imagenUrl:      p.imagenUrl || "",
         precioUnitario,
         cantidad,
         subtotal,
@@ -262,7 +263,7 @@ router.post("/manual", checkRoleToken("admin"), async (req, res) => {
         ? Number(it.precioUnitario)
         : Number(p.precio);
       const subtotal = Math.round(precioUnitario * cantidad * 100) / 100;
-      itemsNorm.push({ postreId: p._id, slug: p.slug, nombre: p.nombre, precioUnitario, cantidad, subtotal });
+      itemsNorm.push({ postreId: p._id, slug: p.slug, nombre: p.nombre, imagenUrl: p.imagenUrl || "", precioUnitario, cantidad, subtotal });
       subtotalProductos += subtotal;
     }
     subtotalProductos = Math.round(subtotalProductos * 100) / 100;
@@ -387,6 +388,21 @@ router.get("/public/:token", async (req, res) => {
     if (!p) return res.status(404).json({ message: "Comprobante no encontrado" });
 
     const abonado = Number(p.anticipo?.monto) || 0;
+
+    // Los pedidos levantados antes de que se guardara la foto no traen
+    // snapshot, así que para esos se busca la del catálogo. Es una sola
+    // consulta y solo cuando hace falta: no vale la pena dejar sin imagen
+    // los pedidos que ya estaban capturados.
+    const sinFoto = (p.items || []).filter((it) => !it.imagenUrl && it.postreId);
+    let fotos = new Map();
+    if (sinFoto.length) {
+      const catalogo = await Postre.find(
+        { _id: { $in: sinFoto.map((it) => it.postreId) } },
+        "imagenUrl"
+      ).lean();
+      fotos = new Map(catalogo.map((c) => [String(c._id), c.imagenUrl || ""]));
+    }
+
     res.json({
       data: {
         numeroOrden: p.numeroOrden,
@@ -394,6 +410,7 @@ router.get("/public/:token", async (req, res) => {
         cliente: { nombre: p.cliente?.nombre || "" },
         items: (p.items || []).map((it) => ({
           nombre: it.nombre, cantidad: it.cantidad,
+          imagenUrl: it.imagenUrl || fotos.get(String(it.postreId)) || "",
           precioUnitario: it.precioUnitario, subtotal: it.subtotal,
         })),
         subtotalProductos: p.subtotalProductos,

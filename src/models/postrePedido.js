@@ -19,6 +19,10 @@ const itemSchema = new mongoose.Schema(
     slug:            { type: String, required: true },
     nombre:          { type: String, required: true },          // snapshot
     precioUnitario:  { type: Number, required: true, min: 0 },  // snapshot
+    // Snapshot de la foto, por la misma razón que el nombre y el precio: si
+    // mañana se le cambia la imagen al postre del catálogo, el comprobante
+    // que la clienta ya tiene abierto debe seguir mostrando lo que encargó.
+    imagenUrl:       { type: String, default: "" },             // snapshot
     cantidad:        { type: Number, required: true, min: 1 },
     subtotal:        { type: Number, required: true, min: 0 },  // precioUnitario × cantidad
   },
