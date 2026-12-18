@@ -343,6 +343,170 @@ router.post("/manual", checkRoleToken("admin"), async (req, res) => {
   }
 });
 
+// ── PUT /postrePedidos/:id — admin: corregir un pedido ────────────
+/**
+ * Para cuando se capturó algo mal: la fecha, la cantidad, el nombre.
+ *
+ * Dos niveles a propósito:
+ *  - Pedido manual: se puede corregir todo, porque el cobro lo lleva la
+ *    pastelería y se ajusta igual de fácil.
+ *  - Pedido de la página: solo entrega, dirección y notas. Los postres y
+ *    los precios ya pasaron por Stripe; cambiarlos aquí dejaría el pedido
+ *    diciendo un total que nunca se le cobró a la clienta.
+ *
+ * El enlace del comprobante NO cambia: si ya se lo mandó por WhatsApp,
+ * esa clienta debe ver la corrección en el mismo enlace, no toparse con
+ * un comprobante muerto.
+ *
+ * El anticipo tampoco se toca: el dinero que ya entró es un hecho. Si la
+ * corrección baja el total por debajo de lo abonado, el saldo queda en
+ * negativo y el comprobante lo dice como "te devolvemos", en vez de
+ * desaparecer la diferencia por redondeo.
+ */
+router.put("/:id", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const pedido = await PostrePedido.findById(req.params.id);
+    if (!pedido) return res.status(404).json({ message: "Pedido no encontrado" });
+
+    const {
+      cliente, items, tipoEntrega, fechaEntrega, horaEntrega,
+      direccionEnvio, notas, costoEnvio: costoEnvioManual,
+    } = req.body || {};
+
+    const esManual = pedido.origen === "manual";
+
+    // ── Datos de entrega y notas: se corrigen en cualquier pedido ──
+    if (tipoEntrega !== undefined) {
+      if (!["recogida", "envio"].includes(tipoEntrega)) {
+        return res.status(400).json({ message: "Indica si lo recoge o se lo llevas" });
+      }
+      pedido.tipoEntrega = tipoEntrega;
+    }
+    if (fechaEntrega !== undefined) {
+      const d = new Date(fechaEntrega);
+      if (isNaN(d)) return res.status(400).json({ message: "La fecha de entrega no es válida" });
+      pedido.fechaEntrega = d;
+    }
+    if (horaEntrega !== undefined) {
+      if (!horaEntrega) return res.status(400).json({ message: "Falta la hora de entrega" });
+      pedido.horaEntrega = horaEntrega;
+    }
+    if (notas !== undefined) pedido.notas = String(notas || "").slice(0, 500);
+
+    if (pedido.tipoEntrega === "envio") {
+      if (direccionEnvio !== undefined) {
+        pedido.direccionEnvio = {
+          calleNumero: direccionEnvio?.calleNumero || "",
+          colonia:     direccionEnvio?.colonia || "",
+          municipio:   direccionEnvio?.municipio || "",
+          referencias: direccionEnvio?.referencias || "",
+          zona:        direccionEnvio?.zona || "",
+        };
+      }
+    } else {
+      // Si pasó de envío a recogida, la dirección y su costo dejan de
+      // aplicar. Dejarlos pegados le cobraría un envío que no habrá.
+      pedido.direccionEnvio = {};
+      if (esManual) pedido.costoEnvio = 0;
+    }
+
+    // ── Cliente: en un pedido de la página el correo es la llave con la
+    //    que la clienta consulta su orden, así que ahí no se toca. ──
+    if (cliente !== undefined) {
+      if (cliente.nombre !== undefined) {
+        if (!String(cliente.nombre).trim()) {
+          return res.status(400).json({ message: "El pedido necesita el nombre de quien encarga" });
+        }
+        pedido.cliente.nombre = String(cliente.nombre).trim();
+      }
+      if (cliente.telefono !== undefined) {
+        if (!String(cliente.telefono).trim()) {
+          return res.status(400).json({ message: "El pedido necesita un teléfono de contacto" });
+        }
+        pedido.cliente.telefono = String(cliente.telefono).trim();
+      }
+      if (esManual && cliente.email !== undefined) {
+        pedido.cliente.email = String(cliente.email || "").toLowerCase().trim();
+      }
+    }
+
+    // ── Postres y precios: solo en pedidos manuales ──
+    if (items !== undefined) {
+      if (!esManual) {
+        return res.status(400).json({
+          message: "Este pedido se pagó en la página, así que sus productos no se pueden cambiar aquí. Corrige la entrega o las notas, o cancélalo y captura uno nuevo.",
+        });
+      }
+      if (!Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ message: "El pedido necesita al menos un postre" });
+      }
+
+      const postreIds = [...new Set(items.map((it) => it.postreId).filter(Boolean))];
+      const postresDB = await Postre.find({ _id: { $in: postreIds } });
+      const postreMap = new Map(postresDB.map((p) => [String(p._id), p]));
+
+      const itemsNorm = [];
+      let subtotalProductos = 0;
+      for (const [idx, it] of items.entries()) {
+        const p = postreMap.get(String(it.postreId));
+        if (!p) return res.status(400).json({ message: `El postre ${idx + 1} ya no existe en el catálogo` });
+        const cantidad = Number(it.cantidad);
+        if (!Number.isFinite(cantidad) || cantidad <= 0) {
+          return res.status(400).json({ message: `Cantidad inválida en ${p.nombre}` });
+        }
+        const precioUnitario = it.precioUnitario != null && Number(it.precioUnitario) >= 0
+          ? Number(it.precioUnitario)
+          : Number(p.precio);
+        const subtotal = Math.round(precioUnitario * cantidad * 100) / 100;
+        itemsNorm.push({
+          postreId: p._id, slug: p.slug, nombre: p.nombre,
+          imagenUrl: p.imagenUrl || "", precioUnitario, cantidad, subtotal,
+        });
+        subtotalProductos += subtotal;
+      }
+      pedido.items = itemsNorm;
+      pedido.subtotalProductos = Math.round(subtotalProductos * 100) / 100;
+    }
+
+    if (esManual && pedido.tipoEntrega === "envio" && costoEnvioManual !== undefined) {
+      pedido.costoEnvio = Math.max(0, Number(costoEnvioManual) || 0);
+    }
+
+    // ── Recalcular total y estado de pago ──
+    if (esManual) {
+      pedido.total = Math.round((pedido.subtotalProductos + pedido.costoEnvio) * 100) / 100;
+      const abonado = Number(pedido.anticipo?.monto) || 0;
+      pedido.estadoPago = abonado >= pedido.total && pedido.total > 0 ? "paid" : "pending";
+    }
+
+    await pedido.save();
+
+    // ── Calendario: rehacer el evento si cambió algo que se ve ahí ──
+    // No hay "actualizar" en el helper, así que se borra y se crea de nuevo.
+    // Si falla, el pedido ya quedó guardado: lo que no puede pasar es que
+    // una falla de Google tire la corrección.
+    try {
+      const gcal = require("../utils/googleCalendar");
+      if (pedido.calendarEventId) await gcal.deleteEvent(pedido.calendarEventId);
+      const eventId = await gcal.createPostreEvent(pedido);
+      pedido.calendarEventId = eventId || "";
+      await pedido.save();
+    } catch (e) {
+      console.error("No se pudo actualizar el evento de calendario del pedido:", e.message);
+    }
+
+    const abonado = Number(pedido.anticipo?.monto) || 0;
+    res.json({
+      message: "Pedido corregido",
+      data: pedido,
+      saldo: Math.round((pedido.total - abonado) * 100) / 100,
+    });
+  } catch (error) {
+    console.error("Error corrigiendo pedido de postres:", error);
+    res.status(400).json({ message: error.message || "No se pudo corregir el pedido" });
+  }
+});
+
 // ── PATCH /postrePedidos/:id/pago — admin: registrar el saldo ──────
 // Para cuando la clienta liquida al recoger. Deja el pedido en "paid" y
 // guarda con qué pagó el resto.
