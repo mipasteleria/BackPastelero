@@ -293,6 +293,426 @@ router.post("/checkout", async (req, res) => {
   }
 });
 
+/**
+ * Arma y valida las cajas de un encargo directo.
+ *
+ * Diferencias a propósito con el checkout de la página:
+ *  - Acepta cajas "sueltas": a veces se venden galletas por cantidad
+ *    libre (una charola, 20 piezas) sin armar cajas de 6 ni de 12.
+ *  - El precio por pieza se puede ajustar: un encargo directo a veces
+ *    lleva otro precio (cortesía, mayoreo).
+ *  - El stock NO bloquea. Quien captura es la dueña, que ya decidió que
+ *    sí lo hace y va a hornear más. Se devuelven los faltantes para
+ *    avisarle, no para frenarla.
+ *
+ * Devuelve { error } o { cajasNorm, subtotalProductos, stockNeeded, faltantes }.
+ */
+async function armarCajasManuales(cajas) {
+  const slugsUsados = new Set();
+  cajas.forEach((c) => (c.items || []).forEach((it) => slugsUsados.add(it.saborSlug)));
+  const saboresDB = await GalletaSabor.find({ slug: { $in: [...slugsUsados] } });
+  const saborMap = Object.fromEntries(saboresDB.map((s) => [s.slug, s]));
+
+  const cajasNorm = [];
+  const stockNeeded = {};
+
+  for (const [idx, caja] of cajas.entries()) {
+    const tamano = ["6", "12", "suelta"].includes(String(caja.tamano)) ? String(caja.tamano) : null;
+    if (!tamano) return { error: `Caja ${idx + 1}: elige si es de 6, de 12 o galletas sueltas` };
+
+    const items = Array.isArray(caja.items) ? caja.items : [];
+    const totalPiezas = items.reduce((s, it) => s + (Number(it.cantidad) || 0), 0);
+    if (totalPiezas < 1) return { error: `Caja ${idx + 1}: agrega al menos una galleta` };
+    // La regla de "exactamente 6 o 12" solo aplica si se eligió ese
+    // tamaño: es lo que hace que una caja sea una caja.
+    if (tamano !== "suelta" && totalPiezas !== Number(tamano)) {
+      return { error: `Caja ${idx + 1}: una caja de ${tamano} lleva exactamente ${tamano} galletas (tiene ${totalPiezas})` };
+    }
+
+    const itemsNorm = [];
+    let subtotalCaja = 0;
+    for (const it of items) {
+      const s = saborMap[it.saborSlug];
+      if (!s) return { error: `El sabor "${it.saborSlug}" ya no está en el catálogo` };
+      const cant = Number(it.cantidad);
+      if (!Number.isFinite(cant) || cant < 1) return { error: `Cantidad inválida en "${s.nombre}"` };
+      const precioUnitario = it.precioUnitario != null && Number(it.precioUnitario) >= 0
+        ? Number(it.precioUnitario)
+        : Number(s.precio);
+      itemsNorm.push({ saborSlug: s.slug, saborNombre: s.nombre, cantidad: cant, precioUnitario });
+      subtotalCaja += precioUnitario * cant;
+      stockNeeded[s.slug] = (stockNeeded[s.slug] || 0) + cant;
+    }
+
+    subtotalCaja = Math.round(subtotalCaja * 100) / 100;
+    cajasNorm.push({ tamano, items: itemsNorm, subtotal: subtotalCaja, descuento: 0, total: subtotalCaja });
+  }
+
+  // Faltantes: informativo, nunca bloqueante.
+  const faltantes = [];
+  for (const [slug, needed] of Object.entries(stockNeeded)) {
+    const s = saborMap[slug];
+    if (s && s.stock < needed) {
+      faltantes.push({ slug, nombre: s.nombre, faltan: needed - s.stock, hay: s.stock, necesita: needed });
+    }
+  }
+
+  const subtotalProductos = Math.round(cajasNorm.reduce((s, c) => s + c.total, 0) * 100) / 100;
+  return { cajasNorm, subtotalProductos, stockNeeded, faltantes };
+}
+
+/**
+ * Descuenta del inventario lo que se llevó el pedido.
+ * Clamp en 0 como en el webhook: un stock negativo falsearía el inventario.
+ */
+async function descontarStock(stockNeeded) {
+  for (const [slug, qty] of Object.entries(stockNeeded)) {
+    const sabor = await GalletaSabor.findOneAndUpdate({ slug }, { $inc: { stock: -qty } }, { new: true });
+    if (sabor && sabor.stock < 0) { sabor.stock = 0; await sabor.save(); }
+  }
+}
+
+// ── POST /galletaPedidos/manual — admin: agendar un encargo directo ──
+/**
+ * Captura galletas que le encargaron a la pastelería fuera de la página
+ * (WhatsApp, teléfono, mostrador) para que entren a la agenda.
+ *
+ * Igual que el de postres: no pasa por Stripe, no exige correo y no
+ * aplica la regla de días hábiles ni las fechas bloqueadas — esas reglas
+ * protegen a la pastelería de un desconocido, y aquí quien captura es la
+ * dueña, que ya decidió que sí puede.
+ *
+ * A diferencia de los postres, aquí sí hay inventario: el stock se
+ * descuenta al capturar, porque el encargo ya está comprometido. En la
+ * página se descuenta hasta que Stripe cobra.
+ */
+router.post("/manual", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const {
+      cliente, cajas, tipoEntrega, fechaEntrega, horaEntrega,
+      direccionEnvio, notas, costoEnvio: costoEnvioManual,
+      anticipoMonto, anticipoMetodo,
+    } = req.body || {};
+
+    if (!cliente?.nombre || !cliente?.telefono) {
+      return res.status(400).json({ message: "Necesitamos al menos nombre y teléfono de quien encarga" });
+    }
+    if (!Array.isArray(cajas) || cajas.length === 0) {
+      return res.status(400).json({ message: "Agrega al menos una caja o unas galletas sueltas" });
+    }
+    if (!["recogida", "envio"].includes(tipoEntrega)) {
+      return res.status(400).json({ message: "Indica si lo recoge o se lo llevas" });
+    }
+    if (!fechaEntrega) return res.status(400).json({ message: "Falta la fecha de entrega" });
+    if (!horaEntrega)  return res.status(400).json({ message: "Falta la hora de entrega" });
+
+    const armado = await armarCajasManuales(cajas);
+    if (armado.error) return res.status(400).json({ message: armado.error });
+    const { cajasNorm, subtotalProductos, stockNeeded, faltantes } = armado;
+
+    // El envío se cobra a criterio de la pastelería, no por zona.
+    let costoEnvio = 0;
+    let direccionFinal = {};
+    if (tipoEntrega === "envio") {
+      costoEnvio = Math.max(0, Number(costoEnvioManual) || 0);
+      direccionFinal = {
+        calleNumero: direccionEnvio?.calleNumero || "",
+        colonia:     direccionEnvio?.colonia || "",
+        municipio:   direccionEnvio?.municipio || "",
+        referencias: direccionEnvio?.referencias || "",
+        zona:        direccionEnvio?.zona || "",
+      };
+    }
+
+    const total = Math.round((subtotalProductos + costoEnvio) * 100) / 100;
+
+    // El anticipo nunca puede pasar del total: si se captura de más, queda
+    // un saldo negativo que el comprobante le mostraría a la clienta.
+    const anticipo = Math.min(Math.max(0, Number(anticipoMonto) || 0), total);
+    const metodo = ["efectivo", "transferencia", "terminal"].includes(anticipoMetodo) ? anticipoMetodo : "";
+    if (anticipo > 0 && !metodo) {
+      return res.status(400).json({ message: "Dinos con qué método pagó el anticipo" });
+    }
+    const liquidado = anticipo >= total && total > 0;
+
+    const { numeroOrden, consecutivo } = await generarNumeroOrden("GNY");
+
+    const pedido = await GalletaPedido.create({
+      numeroOrden,
+      consecutivo,
+      origen: "manual",
+      cliente: {
+        nombre:   cliente.nombre,
+        email:    cliente.email ? String(cliente.email).toLowerCase().trim() : "",
+        telefono: cliente.telefono,
+        userId:   cliente.userId || null,
+      },
+      cajas: cajasNorm,
+      subtotalProductos,
+      costoEnvio,
+      total,
+      tipoEntrega,
+      fechaEntrega: new Date(fechaEntrega),
+      horaEntrega,
+      direccionEnvio: direccionFinal,
+      notas: (notas || "").slice(0, 500),
+      // Un anticipo parcial no es "pagado": queda pendiente para que el
+      // saldo no se pierda de vista hasta que se liquide.
+      estadoPago: liquidado ? "paid" : "pending",
+      estado: "confirmado",
+      metodoPago: metodo,
+      anticipo: { monto: anticipo, metodo, fecha: anticipo > 0 ? new Date() : null },
+      stockDescontado: true,
+      publicToken: require("crypto").randomBytes(16).toString("hex"),
+    });
+
+    await descontarStock(stockNeeded);
+
+    // Que entre al calendario igual que un pedido de la página.
+    try {
+      const eventId = await createGalletaEvent(pedido);
+      if (eventId) { pedido.calendarEventId = eventId; await pedido.save(); }
+    } catch (e) {
+      console.error("No se pudo crear el evento de calendario del pedido manual de galletas:", e.message);
+    }
+
+    res.status(201).json({
+      message: "Pedido agendado",
+      data: pedido,
+      enlaceComprobante: `${FRONT_DOMAIN}/pedido/${pedido.publicToken}`,
+      faltantes,
+    });
+  } catch (error) {
+    console.error("Error creando pedido manual de galletas:", error);
+    res.status(400).json({ message: error.message || "No se pudo agendar el pedido" });
+  }
+});
+
+// ── PUT /galletaPedidos/:id — admin: corregir un pedido ───────────
+/**
+ * Mismos dos niveles que en postres: un encargo directo se corrige
+ * entero; uno de la página solo en entrega, dirección y notas, porque
+ * sus cajas ya pasaron por Stripe.
+ *
+ * El enlace del comprobante no cambia y el anticipo no se reescribe: si
+ * la corrección baja el total por debajo de lo abonado, el saldo queda
+ * negativo y el comprobante lo dice como devolución.
+ */
+router.put("/:id", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const pedido = await GalletaPedido.findById(req.params.id);
+    if (!pedido) return res.status(404).json({ message: "Pedido no encontrado" });
+
+    const {
+      cliente, cajas, tipoEntrega, fechaEntrega, horaEntrega,
+      direccionEnvio, notas, costoEnvio: costoEnvioManual,
+    } = req.body || {};
+
+    const esManual = pedido.origen === "manual";
+    let faltantes = [];
+
+    if (tipoEntrega !== undefined) {
+      if (!["recogida", "envio"].includes(tipoEntrega)) {
+        return res.status(400).json({ message: "Indica si lo recoge o se lo llevas" });
+      }
+      pedido.tipoEntrega = tipoEntrega;
+    }
+    if (fechaEntrega !== undefined) {
+      const d = new Date(fechaEntrega);
+      if (isNaN(d)) return res.status(400).json({ message: "La fecha de entrega no es válida" });
+      pedido.fechaEntrega = d;
+    }
+    if (horaEntrega !== undefined) {
+      if (!horaEntrega) return res.status(400).json({ message: "Falta la hora de entrega" });
+      pedido.horaEntrega = horaEntrega;
+    }
+    if (notas !== undefined) pedido.notas = String(notas || "").slice(0, 500);
+
+    if (pedido.tipoEntrega === "envio") {
+      if (direccionEnvio !== undefined) {
+        pedido.direccionEnvio = {
+          calleNumero: direccionEnvio?.calleNumero || "",
+          colonia:     direccionEnvio?.colonia || "",
+          municipio:   direccionEnvio?.municipio || "",
+          referencias: direccionEnvio?.referencias || "",
+          zona:        direccionEnvio?.zona || "",
+        };
+      }
+    } else {
+      // Si pasó de envío a recogida, la dirección y su costo dejan de
+      // aplicar: dejarlos pegados le cobraría un envío que no habrá.
+      pedido.direccionEnvio = {};
+      if (esManual) pedido.costoEnvio = 0;
+    }
+
+    if (cliente !== undefined) {
+      if (cliente.nombre !== undefined) {
+        if (!String(cliente.nombre).trim()) {
+          return res.status(400).json({ message: "El pedido necesita el nombre de quien encarga" });
+        }
+        pedido.cliente.nombre = String(cliente.nombre).trim();
+      }
+      if (cliente.telefono !== undefined) {
+        if (!String(cliente.telefono).trim()) {
+          return res.status(400).json({ message: "El pedido necesita un teléfono de contacto" });
+        }
+        pedido.cliente.telefono = String(cliente.telefono).trim();
+      }
+      // En un pedido de la página el correo es la llave con la que la
+      // clienta consulta su orden, así que ahí no se toca.
+      if (esManual && cliente.email !== undefined) {
+        pedido.cliente.email = String(cliente.email || "").toLowerCase().trim();
+      }
+    }
+
+    if (cajas !== undefined) {
+      if (!esManual) {
+        return res.status(400).json({
+          message: "Este pedido se pagó en la página, así que sus galletas no se pueden cambiar aquí. Corrige la entrega o las notas, o cancélalo y captura uno nuevo.",
+        });
+      }
+      if (!Array.isArray(cajas) || cajas.length === 0) {
+        return res.status(400).json({ message: "El pedido necesita al menos una caja" });
+      }
+
+      const armado = await armarCajasManuales(cajas);
+      if (armado.error) return res.status(400).json({ message: armado.error });
+
+      // El inventario se ajusta por la diferencia: lo que ya se había
+      // descontado se devuelve y se descuenta lo nuevo. Sin esto, cada
+      // corrección descontaría otra vez el pedido completo.
+      if (pedido.stockDescontado) {
+        const previo = {};
+        pedido.cajas.forEach((c) => c.items.forEach((it) => {
+          previo[it.saborSlug] = (previo[it.saborSlug] || 0) + it.cantidad;
+        }));
+        await descontarStock(Object.fromEntries(Object.entries(previo).map(([k, v]) => [k, -v])));
+      }
+      await descontarStock(armado.stockNeeded);
+
+      pedido.cajas = armado.cajasNorm;
+      pedido.subtotalProductos = armado.subtotalProductos;
+      pedido.stockDescontado = true;
+      faltantes = armado.faltantes;
+    }
+
+    if (esManual && pedido.tipoEntrega === "envio" && costoEnvioManual !== undefined) {
+      pedido.costoEnvio = Math.max(0, Number(costoEnvioManual) || 0);
+    }
+
+    if (esManual) {
+      pedido.total = Math.round((pedido.subtotalProductos + pedido.costoEnvio) * 100) / 100;
+      const abonado = Number(pedido.anticipo?.monto) || 0;
+      pedido.estadoPago = abonado >= pedido.total && pedido.total > 0 ? "paid" : "pending";
+    }
+
+    await pedido.save();
+
+    // Calendario: no hay "actualizar" en el helper, así que se borra y se
+    // crea de nuevo. Si falla, el pedido ya quedó guardado: lo que no puede
+    // pasar es que una falla de Google tire la corrección.
+    try {
+      if (pedido.calendarEventId) await deleteEvent(pedido.calendarEventId);
+      const eventId = await createGalletaEvent(pedido);
+      pedido.calendarEventId = eventId || "";
+      await pedido.save();
+    } catch (e) {
+      console.error("No se pudo actualizar el evento de calendario del pedido de galletas:", e.message);
+    }
+
+    const abonado = Number(pedido.anticipo?.monto) || 0;
+    res.json({
+      message: "Pedido corregido",
+      data: pedido,
+      saldo: Math.round((pedido.total - abonado) * 100) / 100,
+      faltantes,
+    });
+  } catch (error) {
+    console.error("Error corrigiendo pedido de galletas:", error);
+    res.status(400).json({ message: error.message || "No se pudo corregir el pedido" });
+  }
+});
+
+// ── PATCH /galletaPedidos/:id/pago — admin: registrar el saldo ─────
+// Para cuando la clienta liquida al recoger.
+router.patch("/:id/pago", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const { monto, metodo } = req.body || {};
+    const pedido = await GalletaPedido.findById(req.params.id);
+    if (!pedido) return res.status(404).json({ message: "Pedido no encontrado" });
+
+    const abonado = Number(pedido.anticipo?.monto) || 0;
+    const porCobrar = Math.round((pedido.total - abonado) * 100) / 100;
+    const abono = monto != null ? Math.min(Math.max(0, Number(monto) || 0), porCobrar) : porCobrar;
+
+    if (!["efectivo", "transferencia", "terminal"].includes(metodo)) {
+      return res.status(400).json({ message: "Dinos con qué método te pagó" });
+    }
+    if (abono <= 0) return res.status(400).json({ message: "Este pedido ya no tiene saldo por cobrar" });
+
+    pedido.anticipo.monto = Math.round((abonado + abono) * 100) / 100;
+    pedido.anticipo.metodo = metodo;
+    pedido.anticipo.fecha = new Date();
+    pedido.metodoPago = metodo;
+    if (pedido.anticipo.monto >= pedido.total) pedido.estadoPago = "paid";
+    await pedido.save();
+
+    res.json({
+      message: "Pago registrado",
+      data: pedido,
+      saldo: Math.round((pedido.total - pedido.anticipo.monto) * 100) / 100,
+    });
+  } catch (error) {
+    res.status(400).json({ message: error.message });
+  }
+});
+
+// ── GET /galletaPedidos/public/:token — comprobante para la clienta ──
+/**
+ * Lo que se abre desde el enlace de WhatsApp. Whitelist estricta: la
+ * clienta ve su pedido, nunca notas internas ni costos.
+ */
+router.get("/public/:token", async (req, res) => {
+  try {
+    const token = String(req.params.token || "");
+    if (token.length < 16) return res.status(404).json({ message: "Comprobante no encontrado" });
+    const p = await GalletaPedido.findOne({ publicToken: token });
+    if (!p) return res.status(404).json({ message: "Comprobante no encontrado" });
+
+    const abonado = Number(p.anticipo?.monto) || 0;
+    res.json({
+      data: {
+        tipo: "galletas",
+        numeroOrden: p.numeroOrden,
+        estado: p.estado,
+        cliente: { nombre: p.cliente?.nombre || "" },
+        // El comprobante se lee en el teléfono: se aplana cada caja a un
+        // renglón con sus sabores, en vez de una tabla anidada.
+        items: (p.cajas || []).map((c) => ({
+          nombre: c.tamano === "suelta"
+            ? "Galletas"
+            : `Caja de ${c.tamano}`,
+          detalle: (c.items || []).map((it) => `${it.cantidad}× ${it.saborNombre}`).join(", "),
+          cantidad: (c.items || []).reduce((s, it) => s + it.cantidad, 0),
+          subtotal: c.total,
+        })),
+        subtotalProductos: p.subtotalProductos,
+        costoEnvio: p.costoEnvio,
+        total: p.total,
+        anticipo: abonado,
+        saldo: Math.round((p.total - abonado) * 100) / 100,
+        tipoEntrega: p.tipoEntrega,
+        fechaEntrega: p.fechaEntrega,
+        horaEntrega: p.horaEntrega,
+        direccionEnvio: p.tipoEntrega === "envio" ? p.direccionEnvio : null,
+        notas: p.notas,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
 // ── GET /galletaPedidos/orden/:numeroOrden ──────────────────────────
 // Cualquiera con el número de orden puede consultar su estado (no expone
 // info sensible — solo lo necesario para el cliente: detalle, estado,

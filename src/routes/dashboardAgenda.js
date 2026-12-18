@@ -57,7 +57,14 @@ router.get("/dashboard-agenda", checkRoleToken("admin"), async (req, res) => {
     const diaISO = (d) => new Date(d).toISOString().slice(0, 10);
 
     const [galletas, postres, vintage, cotizaciones, bloqueadas, mostrador] = await Promise.all([
-      GalletaPedido.find({ ...enMes("fechaEntrega"), estadoPago: "paid" }),
+      // Mismo criterio que los postres: los de la página solo cuentan si
+      // Stripe cobró, los capturados a mano cuentan siempre aunque traigan
+      // saldo pendiente — hay que hornearlos igual.
+      GalletaPedido.find({
+        ...enMes("fechaEntrega"),
+        $or: [{ estadoPago: "paid" }, { origen: "manual" }],
+        estado: { $ne: "cancelado" },
+      }),
       // Los de la página solo cuentan si Stripe cobró. Los capturados a
       // mano cuentan siempre: un encargo con anticipo parcial sigue
       // pendiente de pago, pero hay que hornearlo igual — si se filtrara
@@ -129,8 +136,13 @@ router.get("/dashboard-agenda", checkRoleToken("admin"), async (req, res) => {
     const conMetodo = [
       ...vintage.map((p) => ({ metodo: p.anticipoMetodo, monto: p.total || 0 })),
       ...cotizaciones.map((p) => ({ metodo: p.anticipoMetodo, monto: p.precio || 0 })),
-      // Galletas se cobran siempre en línea, así que llevan comisión.
-      ...galletas.map((p) => ({ metodo: "stripe", monto: p.total || 0 })),
+      // Galletas: las de la página pasan por Stripe, pero un encargo
+      // capturado a mano pudo cobrarse en efectivo. Cobrarle comisión a
+      // ese sería inventarle un gasto a la pastelería.
+      ...galletas.map((p) => ({
+        metodo: p.origen === "manual" ? (p.metodoPago || "efectivo") : "stripe",
+        monto: p.total || 0,
+      })),
       // Postres: los de la página pasan por Stripe, pero un encargo
       // capturado a mano pudo cobrarse en efectivo. Cobrarle comisión a
       // ese sería inventarle un gasto a la pastelería.
