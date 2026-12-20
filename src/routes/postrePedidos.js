@@ -539,6 +539,55 @@ router.patch("/:id/pago", checkRoleToken("admin"), async (req, res) => {
   }
 });
 
+// ── PATCH /postrePedidos/:id/anticipo — admin: corregir lo capturado ──
+/**
+ * Corrige el monto del anticipo cuando se capturó mal.
+ *
+ * Es distinto de /pago a propósito, aunque toquen el mismo campo:
+ *  - /pago SUMA dinero que acaba de entrar.
+ *  - /anticipo REEMPLAZA la cifra porque la anterior estaba equivocada.
+ * Si fueran la misma ruta, un error de dedo al corregir se registraría
+ * como un cobro que nunca ocurrió, y al revés.
+ *
+ * No se recorta al total: si de verdad le pagó de más, el saldo queda
+ * negativo y el comprobante lo dice como devolución. Recortarlo en
+ * silencio escondería dinero que la clienta sí entregó.
+ */
+router.patch("/:id/anticipo", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const { monto, metodo } = req.body || {};
+    const pedido = await PostrePedido.findById(req.params.id);
+    if (!pedido) return res.status(404).json({ message: "Pedido no encontrado" });
+
+    const nuevo = Math.round(Math.max(0, Number(monto) || 0) * 100) / 100;
+    if (!Number.isFinite(nuevo)) {
+      return res.status(400).json({ message: "El monto del anticipo no es válido" });
+    }
+    // El método solo hace falta si hay dinero de por medio. Corregir a 0
+    // significa "en realidad no me dio nada", y entonces no hubo método.
+    if (nuevo > 0 && !["efectivo", "transferencia", "terminal"].includes(metodo)) {
+      return res.status(400).json({ message: "Dinos con qué método te pagó" });
+    }
+
+    pedido.anticipo = {
+      monto: nuevo,
+      metodo: nuevo > 0 ? metodo : "",
+      fecha: nuevo > 0 ? (pedido.anticipo?.fecha || new Date()) : null,
+    };
+    pedido.metodoPago = nuevo > 0 ? metodo : "";
+    pedido.estadoPago = nuevo >= pedido.total && pedido.total > 0 ? "paid" : "pending";
+    await pedido.save();
+
+    res.json({
+      message: "Anticipo corregido",
+      data: pedido,
+      saldo: Math.round((pedido.total - nuevo) * 100) / 100,
+    });
+  } catch (error) {
+    res.status(400).json({ message: error.message });
+  }
+});
+
 // ── GET /postrePedidos/public/:token — comprobante para la clienta ──
 /**
  * Lo que se abre desde el enlace de WhatsApp. Whitelist estricta: la

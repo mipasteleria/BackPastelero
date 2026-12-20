@@ -667,6 +667,46 @@ router.patch("/:id/pago", checkRoleToken("admin"), async (req, res) => {
   }
 });
 
+// ── PATCH /galletaPedidos/:id/anticipo — admin: corregir lo capturado ──
+/**
+ * Corrige el monto del anticipo cuando se capturó mal. Ver la ruta
+ * gemela en postrePedidos: /pago SUMA dinero que entró, /anticipo
+ * REEMPLAZA una cifra equivocada. Son dos hechos distintos y mezclarlos
+ * registraría cobros que nunca ocurrieron.
+ */
+router.patch("/:id/anticipo", checkRoleToken("admin"), async (req, res) => {
+  try {
+    const { monto, metodo } = req.body || {};
+    const pedido = await GalletaPedido.findById(req.params.id);
+    if (!pedido) return res.status(404).json({ message: "Pedido no encontrado" });
+
+    const nuevo = Math.round(Math.max(0, Number(monto) || 0) * 100) / 100;
+    if (!Number.isFinite(nuevo)) {
+      return res.status(400).json({ message: "El monto del anticipo no es válido" });
+    }
+    if (nuevo > 0 && !["efectivo", "transferencia", "terminal"].includes(metodo)) {
+      return res.status(400).json({ message: "Dinos con qué método te pagó" });
+    }
+
+    pedido.anticipo = {
+      monto: nuevo,
+      metodo: nuevo > 0 ? metodo : "",
+      fecha: nuevo > 0 ? (pedido.anticipo?.fecha || new Date()) : null,
+    };
+    pedido.metodoPago = nuevo > 0 ? metodo : "";
+    pedido.estadoPago = nuevo >= pedido.total && pedido.total > 0 ? "paid" : "pending";
+    await pedido.save();
+
+    res.json({
+      message: "Anticipo corregido",
+      data: pedido,
+      saldo: Math.round((pedido.total - nuevo) * 100) / 100,
+    });
+  } catch (error) {
+    res.status(400).json({ message: error.message });
+  }
+});
+
 // ── GET /galletaPedidos/public/:token — comprobante para la clienta ──
 /**
  * Lo que se abre desde el enlace de WhatsApp. Whitelist estricta: la
