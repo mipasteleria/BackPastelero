@@ -11,6 +11,7 @@ const { resolverZona, ZONAS } = require("../utils/zonasEnvio");
 const { validarFechaHora, getSlotsValidos } = require("../utils/galletaSlots");
 const { createGalletaEvent, deleteEvent } = require("../utils/googleCalendar");
 const { mountNotaInternaRoutes } = require("../utils/notaInternaRoute");
+const { crearSesionSaldo } = require("../utils/pagoSaldo");
 
 const FRONT_DOMAIN = process.env.FRONT_DOMAIN;
 
@@ -712,6 +713,31 @@ router.patch("/:id/anticipo", checkRoleToken("admin"), async (req, res) => {
  * Lo que se abre desde el enlace de WhatsApp. Whitelist estricta: la
  * clienta ve su pedido, nunca notas internas ni costos.
  */
+/**
+ * POST /public/:token/pagar-saldo — liquidar en línea desde el comprobante.
+ * Gemela de la de postres; ver `src/utils/pagoSaldo.js` para el porqué de
+ * que el importe no venga nunca del navegador.
+ */
+router.post("/public/:token/pagar-saldo", async (req, res) => {
+  try {
+    const token = String(req.params.token || "");
+    if (token.length < 16) return res.status(404).json({ message: "Comprobante no encontrado" });
+    const p = await GalletaPedido.findOne({ publicToken: token });
+    if (!p) return res.status(404).json({ message: "Comprobante no encontrado" });
+
+    const { url, saldo } = await crearSesionSaldo(p, "saldo_galleta", "Saldo de tu pedido");
+    res.json({ url, saldo });
+  } catch (e) {
+    console.error("Error creando pago de saldo (galletas):", e);
+    // Solo los mensajes marcados como visibles salen tal cual. Lo demás
+    // (Stripe, la base) puede traer detalles internos, y esta página es
+    // pública: ahí va un mensaje que la clienta pueda accionar.
+    res.status(e.visible ? e.status : 500).json({
+      message: e.visible ? e.message : "No pudimos abrir el pago. Escríbenos por WhatsApp y lo resolvemos.",
+    });
+  }
+});
+
 router.get("/public/:token", async (req, res) => {
   try {
     const token = String(req.params.token || "");

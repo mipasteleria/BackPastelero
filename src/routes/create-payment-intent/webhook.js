@@ -14,6 +14,7 @@ const { sendPostreConfirmation, sendPostreConfirmationToAdmin } = require("./pos
 const { sendVintageConfirmation, sendVintageConfirmationToAdmin } = require("./vintageEmails");
 const { createGalletaEvent, createPostreEvent, createCotizacionEvent } = require("../../utils/googleCalendar");
 const { syncPersonalizadaCalendar, syncVintageCalendar } = require("../../utils/pedidoCalendarSync");
+const { acreditarSaldo } = require("../../utils/pagoSaldo");
 
 /**
  * POST /webhook/stripe
@@ -154,6 +155,22 @@ router.post("/", async (req, res) => {
     const esPostre    = tipoSession === "postre";
     const esCarrito   = tipoSession === "carrito";
     const esCurso     = tipoSession === "curso";
+    // Liquidación del saldo de un pedido que YA existe. Se trata aparte de
+    // los demás: el pedido no hay que darlo de alta otra vez, solo abonarle
+    // lo que entró. Ver src/utils/pagoSaldo.js.
+    const esSaldo     = tipoSession === "saldo_postre" || tipoSession === "saldo_galleta";
+
+    if (esSaldo) {
+      // Un saldo solo importa cuando se cobró. Si la clienta abandonó el
+      // pago o le rechazaron la tarjeta, el pedido se queda tal cual
+      // estaba, con su saldo pendiente: no hay nada que cancelar.
+      if (event.type === "checkout.session.completed") {
+        const Model = tipoSession === "saldo_postre" ? PostrePedido : GalletaPedido;
+        await acreditarSaldo(Model, session);
+        await crearNotificacionPago(session);
+      }
+      return res.json({ received: true });
+    }
 
     switch (event.type) {
       case "checkout.session.completed":

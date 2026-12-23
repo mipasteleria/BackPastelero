@@ -129,7 +129,7 @@ const galletaPedidoSchema = new mongoose.Schema(
      */
     anticipo: {
       monto:  { type: Number, default: 0, min: 0 },
-      metodo: { type: String, enum: ["efectivo", "transferencia", "terminal", ""], default: "" },
+      metodo: { type: String, enum: ["efectivo", "transferencia", "terminal", "stripe", ""], default: "" },
       fecha:  { type: Date, default: null },
     },
 
@@ -138,6 +138,20 @@ const galletaPedidoSchema = new mongoose.Schema(
      * por WhatsApp para que vea su pedido sin tener cuenta.
      */
     publicToken: { type: String, default: "", index: true },
+
+    /**
+     * Pagos del saldo hechos con tarjeta desde el comprobante. Mismo
+     * razonamiento que en los postres: idempotencia del webhook, comisión
+     * correcta cuando el anticipo fue en efectivo, y registro para la dueña.
+     */
+    pagosEnLinea: [
+      {
+        _id: false,
+        sessionId: { type: String, required: true },
+        monto:     { type: Number, required: true, min: 0 },
+        fecha:     { type: Date, default: Date.now },
+      },
+    ],
 
     // Estado operativo del pedido
     estado: {

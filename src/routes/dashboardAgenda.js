@@ -10,6 +10,7 @@ const VentaMostrador = require("../models/ventaMostrador");
 const Cost = require("../models/costs");
 const { desglosarCostos } = require("../utils/desgloseCostos");
 const { getConfigPasarela } = require("../utils/comisionPasarela");
+const { desglosarCobros } = require("../utils/pagoSaldo");
 const { cobraComision, metodoSinRegistrar } = require("../utils/metodoPago");
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -136,20 +137,14 @@ router.get("/dashboard-agenda", checkRoleToken("admin"), async (req, res) => {
     const conMetodo = [
       ...vintage.map((p) => ({ metodo: p.anticipoMetodo, monto: p.total || 0 })),
       ...cotizaciones.map((p) => ({ metodo: p.anticipoMetodo, monto: p.precio || 0 })),
-      // Galletas: las de la página pasan por Stripe, pero un encargo
-      // capturado a mano pudo cobrarse en efectivo. Cobrarle comisión a
-      // ese sería inventarle un gasto a la pastelería.
-      ...galletas.map((p) => ({
-        metodo: p.origen === "manual" ? (p.metodoPago || "efectivo") : "stripe",
-        monto: p.total || 0,
-      })),
-      // Postres: los de la página pasan por Stripe, pero un encargo
-      // capturado a mano pudo cobrarse en efectivo. Cobrarle comisión a
-      // ese sería inventarle un gasto a la pastelería.
-      ...postres.map((p) => ({
-        metodo: p.origen === "manual" ? (p.metodoPago || "efectivo") : "stripe",
-        monto: p.total || 0,
-      })),
+      // Galletas y postres: las de la página pasan completas por Stripe,
+      // pero un encargo capturado a mano pudo cobrarse en efectivo, y
+      // desde que el comprobante deja liquidar en línea, un mismo pedido
+      // puede traer anticipo en efectivo y saldo con tarjeta. Por eso se
+      // desglosa en vez de etiquetar todo el total con un solo método:
+      // así la comisión cae únicamente sobre lo que sí pasó por Stripe.
+      ...galletas.flatMap(desglosarCobros),
+      ...postres.flatMap(desglosarCobros),
       // Mostrador: la terminal de Mercado Pago cobra comisión; el
       // efectivo entra completo.
       ...mostrador.map((v) => ({ metodo: v.metodoPago === "terminal" ? "terminal" : "efectivo", monto: v.total || 0 })),

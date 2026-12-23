@@ -10,6 +10,7 @@ const { generarNumeroOrden } = require("../utils/orderNumber");
 const { resolverZona, ZONAS } = require("../utils/zonasEnvio");
 const { validarFechaHora, getSlotsValidos } = require("../utils/galletaSlots");
 const { mountNotaInternaRoutes } = require("../utils/notaInternaRoute");
+const { crearSesionSaldo } = require("../utils/pagoSaldo");
 
 const FRONT_DOMAIN = process.env.FRONT_DOMAIN;
 
@@ -593,6 +594,37 @@ router.patch("/:id/anticipo", checkRoleToken("admin"), async (req, res) => {
  * Lo que se abre desde el enlace de WhatsApp. Whitelist estricta: la
  * clienta ve su pedido, nunca notas internas ni costos.
  */
+/**
+ * POST /public/:token/pagar-saldo — liquidar en línea desde el comprobante.
+ *
+ * Sin sesión a propósito: quien tiene el enlace es la clienta, y pedirle
+ * una cuenta para pagarte sería ponerle un trámite enfrente justo cuando
+ * quiere darte dinero. Que alguien más con el enlace pague un pedido ajeno
+ * no es un riesgo: el dinero llega a la pastelería igual.
+ *
+ * Lo que sí importa es que el IMPORTE no venga del navegador. Se calcula
+ * del pedido en `crearSesionSaldo`.
+ */
+router.post("/public/:token/pagar-saldo", async (req, res) => {
+  try {
+    const token = String(req.params.token || "");
+    if (token.length < 16) return res.status(404).json({ message: "Comprobante no encontrado" });
+    const p = await PostrePedido.findOne({ publicToken: token });
+    if (!p) return res.status(404).json({ message: "Comprobante no encontrado" });
+
+    const { url, saldo } = await crearSesionSaldo(p, "saldo_postre", "Saldo de tu pedido");
+    res.json({ url, saldo });
+  } catch (e) {
+    console.error("Error creando pago de saldo (postre):", e);
+    // Solo los mensajes marcados como visibles salen tal cual. Lo demás
+    // (Stripe, la base) puede traer detalles internos, y esta página es
+    // pública: ahí va un mensaje que la clienta pueda accionar.
+    res.status(e.visible ? e.status : 500).json({
+      message: e.visible ? e.message : "No pudimos abrir el pago. Escríbenos por WhatsApp y lo resolvemos.",
+    });
+  }
+});
+
 router.get("/public/:token", async (req, res) => {
   try {
     const token = String(req.params.token || "");

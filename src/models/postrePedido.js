@@ -114,7 +114,7 @@ const postrePedidoSchema = new mongoose.Schema(
      */
     anticipo: {
       monto:  { type: Number, default: 0, min: 0 },
-      metodo: { type: String, enum: ["efectivo", "transferencia", "terminal", ""], default: "" },
+      metodo: { type: String, enum: ["efectivo", "transferencia", "terminal", "stripe", ""], default: "" },
       fecha:  { type: Date, default: null },
     },
 
@@ -123,6 +123,26 @@ const postrePedidoSchema = new mongoose.Schema(
      * WhatsApp para que vea su pedido registrado sin tener cuenta.
      */
     publicToken: { type: String, default: "", index: true },
+
+    /**
+     * Pagos del saldo hechos con tarjeta desde el comprobante.
+     *
+     * Existe por tres razones, no solo por registro:
+     *  - Idempotencia: el webhook de Stripe puede repetirse, y `sessionId`
+     *    es lo que impide abonar dos veces el mismo pago.
+     *  - Comisión: un pedido puede tener anticipo en efectivo y saldo con
+     *    tarjeta. Sin saber cuánto entró por cada vía, los analíticos le
+     *    cobrarían comisión de pasarela al efectivo también.
+     *  - Para la dueña, saber qué se pagó solo y qué cobró ella.
+     */
+    pagosEnLinea: [
+      {
+        _id: false,
+        sessionId: { type: String, required: true },
+        monto:     { type: Number, required: true, min: 0 },
+        fecha:     { type: Date, default: Date.now },
+      },
+    ],
 
     estado: {
       type: String,
