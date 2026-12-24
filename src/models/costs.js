@@ -74,6 +74,32 @@ const costSchema = new mongoose.Schema({
     // El interruptor que pidió el usuario: apagado, nada cambia.
     incluirEnPrecio: { type: Boolean, default: false },
   },
+
+  /**
+   * Datos para que una clienta transfiera el saldo de su pedido.
+   *
+   * Viven en la base y NO en el código a propósito: son datos bancarios
+   * de la dueña y el repositorio está en GitHub con colaboradores. Ella
+   * los captura desde el panel y los puede cambiar cuando quiera, sin
+   * depender de nadie y sin que queden en el historial de versiones.
+   *
+   * Se entregan únicamente cuando la clienta los pide desde su
+   * comprobante y solo si ese pedido tiene saldo pendiente.
+   */
+  datosTransferencia: {
+    banco:   { type: String, default: "", trim: true },
+    titular: { type: String, default: "", trim: true },
+    clabe:   { type: String, default: "", trim: true },
+    // Por si quiere agregar algo ("mándame el comprobante por aquí").
+    nota:    { type: String, default: "", trim: true },
+    /**
+     * Mientras esté apagado —o falten banco/titular/CLABE— el
+     * comprobante no ofrece transferencia y cae al botón de WhatsApp de
+     * siempre. Así nunca se le muestra a una clienta un botón que
+     * llevaría a datos vacíos.
+     */
+    activo:  { type: Boolean, default: false },
+  },
 });
 
 module.exports = mongoose.model("Cost", costSchema);

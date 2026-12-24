@@ -11,7 +11,7 @@ const { resolverZona, ZONAS } = require("../utils/zonasEnvio");
 const { validarFechaHora, getSlotsValidos } = require("../utils/galletaSlots");
 const { createGalletaEvent, deleteEvent } = require("../utils/googleCalendar");
 const { mountNotaInternaRoutes } = require("../utils/notaInternaRoute");
-const { crearSesionSaldo } = require("../utils/pagoSaldo");
+const { crearSesionSaldo, saldoDe, getDatosTransferencia } = require("../utils/pagoSaldo");
 
 const FRONT_DOMAIN = process.env.FRONT_DOMAIN;
 
@@ -714,6 +714,30 @@ router.patch("/:id/anticipo", checkRoleToken("admin"), async (req, res) => {
  * clienta ve su pedido, nunca notas internas ni costos.
  */
 /**
+ * GET /public/:token/datos-transferencia — los datos para transferir.
+ *
+ * Gemela de la de postres: los datos solo viajan cuando la clienta
+ * toca el botón, y solo si el pedido debe dinero.
+ */
+router.get("/public/:token/datos-transferencia", async (req, res) => {
+  try {
+    const token = String(req.params.token || "");
+    if (token.length < 16) return res.status(404).json({ message: "Comprobante no encontrado" });
+    const p = await GalletaPedido.findOne({ publicToken: token });
+    if (!p) return res.status(404).json({ message: "Comprobante no encontrado" });
+    if (saldoDe(p) <= 0 || p.estado === "cancelado") {
+      return res.status(400).json({ message: "Este pedido no tiene saldo pendiente." });
+    }
+    const datos = await getDatosTransferencia();
+    if (!datos) return res.status(404).json({ message: "No disponible" });
+    res.json({ data: datos });
+  } catch (e) {
+    console.error("Error entregando datos de transferencia (galletas):", e);
+    res.status(500).json({ message: "No pudimos mostrarte los datos. Escríbenos por WhatsApp." });
+  }
+});
+
+/**
  * POST /public/:token/pagar-saldo — liquidar en línea desde el comprobante.
  * Gemela de la de postres; ver `src/utils/pagoSaldo.js` para el porqué de
  * que el importe no venga nunca del navegador.
@@ -767,6 +791,9 @@ router.get("/public/:token", async (req, res) => {
         total: p.total,
         anticipo: abonado,
         saldo: Math.round((p.total - abonado) * 100) / 100,
+        // Solo el sí/no, nunca los datos: el comprobante necesita saber si
+        // ofrecer el botón, y los datos se piden aparte al tocarlo.
+        hayTransferencia: Boolean(await getDatosTransferencia()),
         tipoEntrega: p.tipoEntrega,
         fechaEntrega: p.fechaEntrega,
         horaEntrega: p.horaEntrega,

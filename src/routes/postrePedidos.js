@@ -10,7 +10,7 @@ const { generarNumeroOrden } = require("../utils/orderNumber");
 const { resolverZona, ZONAS } = require("../utils/zonasEnvio");
 const { validarFechaHora, getSlotsValidos } = require("../utils/galletaSlots");
 const { mountNotaInternaRoutes } = require("../utils/notaInternaRoute");
-const { crearSesionSaldo } = require("../utils/pagoSaldo");
+const { crearSesionSaldo, saldoDe, getDatosTransferencia } = require("../utils/pagoSaldo");
 
 const FRONT_DOMAIN = process.env.FRONT_DOMAIN;
 
@@ -595,6 +595,35 @@ router.patch("/:id/anticipo", checkRoleToken("admin"), async (req, res) => {
  * clienta ve su pedido, nunca notas internas ni costos.
  */
 /**
+ * GET /public/:token/datos-transferencia — los datos para transferir.
+ *
+ * En ruta aparte, y no dentro del comprobante, por decisión de la dueña:
+ * los datos solo viajan cuando la clienta toca el botón. Así no quedan
+ * en el comprobante impreso ni en la respuesta que se carga sola al
+ * abrir el enlace.
+ *
+ * Solo responde si ese pedido DEBE dinero: no tiene sentido dar datos
+ * bancarios para algo que ya está pagado.
+ */
+router.get("/public/:token/datos-transferencia", async (req, res) => {
+  try {
+    const token = String(req.params.token || "");
+    if (token.length < 16) return res.status(404).json({ message: "Comprobante no encontrado" });
+    const p = await PostrePedido.findOne({ publicToken: token });
+    if (!p) return res.status(404).json({ message: "Comprobante no encontrado" });
+    if (saldoDe(p) <= 0 || p.estado === "cancelado") {
+      return res.status(400).json({ message: "Este pedido no tiene saldo pendiente." });
+    }
+    const datos = await getDatosTransferencia();
+    if (!datos) return res.status(404).json({ message: "No disponible" });
+    res.json({ data: datos });
+  } catch (e) {
+    console.error("Error entregando datos de transferencia (postre):", e);
+    res.status(500).json({ message: "No pudimos mostrarte los datos. Escríbenos por WhatsApp." });
+  }
+});
+
+/**
  * POST /public/:token/pagar-saldo — liquidar en línea desde el comprobante.
  *
  * Sin sesión a propósito: quien tiene el enlace es la clienta, y pedirle
@@ -663,6 +692,9 @@ router.get("/public/:token", async (req, res) => {
         total: p.total,
         anticipo: abonado,
         saldo: Math.round((p.total - abonado) * 100) / 100,
+        // Solo el sí/no, nunca los datos: el comprobante necesita saber si
+        // ofrecer el botón, y los datos se piden aparte al tocarlo.
+        hayTransferencia: Boolean(await getDatosTransferencia()),
         tipoEntrega: p.tipoEntrega,
         fechaEntrega: p.fechaEntrega,
         horaEntrega: p.horaEntrega,

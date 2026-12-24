@@ -94,7 +94,7 @@ router.put('/', checkRoleToken('admin'), async (req, res) => {
       fixedCosts, laborCosts,
       costoBrandingPorGalleta, markupGalletasPct, margenMinimoGalleta,
       costoBrandingPorPostre, markupPostresPct,
-      pasarela,
+      pasarela, datosTransferencia,
     } = req.body;
 
     // `fixedCosts` y `laborCosts` son OPCIONALES a propósito.
@@ -120,6 +120,16 @@ router.put('/', checkRoleToken('admin'), async (req, res) => {
     if (pasarela && typeof pasarela === "object") {
       for (const k of ["proveedor", "comisionPct", "comisionFija", "ivaSobreComisionPct", "incluirEnPrecio"]) {
         if (pasarela[k] !== undefined) update[`pasarela.${k}`] = pasarela[k];
+      }
+    }
+    // Datos de transferencia: mismo trato campo por campo que la pasarela.
+    // Importa más aquí, porque apagar el interruptor no debe borrarle la
+    // CLABE — si la vuelve a encender, debe seguir ahí.
+    if (datosTransferencia && typeof datosTransferencia === "object") {
+      for (const k of ["banco", "titular", "clabe", "nota", "activo"]) {
+        if (datosTransferencia[k] !== undefined) {
+          update[`datosTransferencia.${k}`] = datosTransferencia[k];
+        }
       }
     }
     const cost = await Cost.findOneAndUpdate(

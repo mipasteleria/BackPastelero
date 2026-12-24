@@ -180,4 +180,26 @@ function desglosarCobros(pedido) {
   return filas;
 }
 
-module.exports = { crearSesionSaldo, acreditarSaldo, saldoDe, desglosarCobros, ErrorVisible };
+/**
+ * Datos de transferencia de la pastelería, si están listos para usarse.
+ *
+ * Devuelve `null` cuando no están configurados o están apagados. Quien
+ * llame debe tratar ese `null` como "esta pastelería no recibe
+ * transferencias por ahora" y no enseñar el botón: más vale no ofrecer
+ * la opción que mandar a la clienta a una pantalla vacía.
+ */
+async function getDatosTransferencia() {
+  const Cost = require("../models/costs");
+  const cfg = await Cost.findOne().lean();
+  const d = cfg?.datosTransferencia;
+  if (!d || !d.activo) return null;
+  // Los tres datos son indispensables para transferir. Con uno que
+  // falte, la clienta no podría completar la operación.
+  if (!d.banco || !d.titular || !d.clabe) return null;
+  return { banco: d.banco, titular: d.titular, clabe: d.clabe, nota: d.nota || "" };
+}
+
+module.exports = {
+  crearSesionSaldo, acreditarSaldo, saldoDe, desglosarCobros,
+  ErrorVisible, getDatosTransferencia,
+};
