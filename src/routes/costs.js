@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const Cost = require('../models/costs');
+const { validarClabe } = require('../utils/clabe');
 const checkRoleToken = require('../middlewares/myRoleToken');
 
 // Crear un nuevo costo (POST) — solo admin
@@ -126,6 +127,16 @@ router.put('/', checkRoleToken('admin'), async (req, res) => {
     // Importa más aquí, porque apagar el interruptor no debe borrarle la
     // CLABE — si la vuelve a encender, debe seguir ahí.
     if (datosTransferencia && typeof datosTransferencia === "object") {
+      // Una CLABE con un dígito mal se le mostraría a cada clienta y el
+      // dinero acabaría en otra cuenta o rebotando. Se revisa aquí, al
+      // capturarla, que es el único momento en que alguien lo puede ver.
+      if (datosTransferencia.clabe !== undefined && datosTransferencia.clabe !== "") {
+        const chequeo = validarClabe(datosTransferencia.clabe);
+        if (!chequeo.valida) return res.status(400).json({ message: chequeo.motivo });
+        // Se guarda normalizada: sin espacios ni guiones, como la pide
+        // la app del banco al momento de transferir.
+        datosTransferencia.clabe = String(datosTransferencia.clabe).replace(/[\s-]/g, "");
+      }
       for (const k of ["banco", "titular", "clabe", "nota", "activo"]) {
         if (datosTransferencia[k] !== undefined) {
           update[`datosTransferencia.${k}`] = datosTransferencia[k];
